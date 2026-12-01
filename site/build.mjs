@@ -52,6 +52,20 @@ const normalizeBase = (value) => {
 
 const BASE = normalizeBase(process.env.PAGES_BASE ?? `/${REPO.split('/')[1]}/`)
 
+/** The address the READMEs point at. */
+const SELF_URL = `${ORIGIN}${BASE}`
+
+/**
+ * Matches a markdown link to that address, capturing its label.
+ *
+ * The READMEs advertise this site, and this site renders the READMEs, so
+ * without this a page would carry a link to itself. The label stays as text.
+ */
+const SELF_LINK = new RegExp(
+  `\\[([^\\]]+)\\]\\(${SELF_URL.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}?\\)`,
+  'gu',
+)
+
 /**
  * The five editions of the README, in the order the switcher shows them.
  *
@@ -163,6 +177,7 @@ const rewrite = (source) => {
   }
   out = out.replace(/(\]\()(?:\.\/)?docs\//gu, `$1${BASE}docs/`)
   out = out.replace(/(\bsrc=")(?:\.\/)?docs\//gu, `$1${BASE}docs/`)
+  out = out.replace(SELF_LINK, '$1')
   return out
 }
 
@@ -199,7 +214,9 @@ const describe = (source) => {
     if (plain === '') continue
     if (fallback === '') fallback = plain
     // A link line is a signpost, not a summary; the intro paragraph is long.
-    if (plain.length >= 40) return plain
+    // The signpost grows whenever another documentation host is added, so the
+    // floor sits well above the longest one.
+    if (plain.length >= 60) return plain
   }
   return fallback === '' ? 'A desktop pet for DeepSeek Harness.' : fallback
 }
