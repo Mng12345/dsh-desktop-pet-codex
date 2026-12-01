@@ -1,0 +1,67 @@
+# Publish the READMEs as a landing page at mng12345.github.io/dsh-desktop-pet-codex.
+#
+# The pages are generated, not written: site/build.mjs renders the five root
+# READMEs, so the site can only say what the repository says. Nothing is
+# committed twice, and editing a README is the only change a page needs.
+#
+# Pages must be switched to "GitHub Actions" as its source once, in Settings ->
+# Pages. The deploy job fails on a repository where that has not been done.
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'README*.md'
+      - 'docs/**'
+      - 'plugin/icon.svg'
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time, and a running one is allowed to finish: cancelling
+# halfway leaves the half-uploaded artifact as the live site.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install the site's one dependency
+        working-directory: site
+        run: npm ci
+
+      # The script writes _site/ at the repository root — outside its own
+      # directory — because that is what the artifact upload expects.
+      - name: Render the READMEs into _site/
+        working-directory: site
+        run: npm run build
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

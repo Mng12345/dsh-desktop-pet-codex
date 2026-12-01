@@ -4,6 +4,11 @@ pet-app/dist/
 pet-app/node_modules/
 pet-app/src-tauri/target/
 
+# The GitHub Pages site: generated from the READMEs by site/build.mjs, and only
+# ever published, never committed.
+site/node_modules/
+_site/
+
 # The compiled plugin (lib/) IS committed on purpose: package.json exports point
 # at ./lib/index.js, and the plugin market refuses to run install scripts, so a
 # source install has to ship the JavaScript it will load. Regenerate it with

@@ -1,0 +1,16 @@
+{
+  "name": "dsh-desktop-pet-site",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The GitHub Pages site: the five READMEs of the repository, rendered one page per locale.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "markdown-it": "^14.1.0"
+  }
+}
