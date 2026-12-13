@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -395,6 +396,31 @@ mod platform {
     }
 }
 
+/// The pointer's own state, for the drag loop that keeps the pet on the screen.
+///
+/// The window manager cannot be asked whether a button is still held: its drag
+/// loop owns the gesture and gives nothing back, which is exactly why the drag
+/// is driven here instead. Asking the shell directly is the only way to know
+/// when to stop moving the frame.
+#[cfg(windows)]
+mod pointer {
+    /// The primary mouse button, as `GetAsyncKeyState` numbers it.
+    const VK_LBUTTON: i32 = 0x01;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+
+    /// Whether the primary button is held down right now.
+    ///
+    /// The high bit is "currently down"; the low bit only says the button was
+    /// pressed since the last call, and is ignored here.
+    pub fn holding() -> bool {
+        unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 }
+    }
+}
+
 /// How a request to bring the DSH window forward ended.
 ///
 /// Three of these are successes the reader should not hear about; only
@@ -475,6 +501,13 @@ pub struct PetState {
     endpoint: Endpoint,
     hit: Mutex<Option<HitRect>>,
     click_through: Mutex<bool>,
+    /// Whether the drag loop is moving the frame right now.
+    ///
+    /// Read by the click-through watcher (a held frame must stay solid, or the
+    /// page never sees the end of the gesture) and by the move handler (the
+    /// loop already clamps what it places, so re-checking every one of its
+    /// steps would only cost a monitor enumeration per frame).
+    dragging: AtomicBool,
 }
 
 /// This app's private state directory, matching the Host half's layout.
@@ -560,11 +593,206 @@ fn same_place(left: (i32, i32), right: (i32, i32)) -> bool {
     (left.0 - right.0).abs() <= 1 && (left.1 - right.1).abs() <= 1
 }
 
-/// Where the roster belongs, given where the pet is and how tall the roster is.
-fn roster_slot(pet_at: (i32, i32), pet_size: (i32, i32), roster_size: (i32, i32), scale: f64) -> (i32, i32) {
-    let x = pet_at.0 + (pet_size.0 - roster_size.0) / 2;
-    let y = pet_at.1 - roster_size.1 - (ROSTER_GAP * scale).round() as i32;
+/// The gap between the two frames, in the physical pixels positions are in.
+fn gap_px(scale: f64) -> i32 {
+    (ROSTER_GAP * scale).round() as i32
+}
+
+/// Where the roster's top-left corner sits relative to the pet's.
+///
+/// The one description of the pair's geometry: `roster_slot` adds it to the
+/// pet's corner, `follow_roster` subtracts it from the roster's, and the screen
+/// clamp reads it to work out how much room the roster needs around the pet.
+fn slot_offset(pet: (i32, i32), roster: (i32, i32), gap: i32) -> (i32, i32) {
+    ((pet.0 - roster.0) / 2, -roster.1 - gap)
+}
+
+/// Where the roster belongs, given where the pet is and how big both frames are.
+fn roster_slot(pet_at: (i32, i32), pet_size: (i32, i32), roster_size: (i32, i32), gap: i32) -> (i32, i32) {
+    let (dx, dy) = slot_offset(pet_size, roster_size, gap);
+    (pet_at.0 + dx, pet_at.1 + dy)
+}
+
+/// A monitor's usable desktop, in physical pixels.
+///
+/// The work area rather than the whole screen: the taskbar is part of the
+/// desktop a pet should not disappear behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkArea {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// The room the roster needs around the pet, as `(left, top, right, bottom)`.
+///
+/// The roster hangs above the pet and is wider than she is, so the pair takes
+/// more room than the character window alone. Reserving that room is what keeps
+/// the pair on the screen: the pet stops early instead of carrying the list
+/// over the top edge with her.
+fn pair_margins(pet: (i32, i32), roster: Option<(i32, i32)>, gap: i32) -> (i32, i32, i32, i32) {
+    let Some(roster) = roster else {
+        return (0, 0, 0, 0);
+    };
+    let (dx, dy) = slot_offset(pet, roster, gap);
+    ((-dx).max(0), (-dy).max(0), (dx + roster.0 - pet.0).max(0), 0)
+}
+
+/// A value brought inside `[low, high]`.
+///
+/// When `high` is below `low` the window is bigger than the space it is meant to
+/// fit in, and the start of that space is the best that can be done.
+fn fit(value: i32, low: i32, high: i32) -> i32 {
+    if high < low { low } else { value.clamp(low, high) }
+}
+
+/// Where the pet's top-left corner may go: inside the work area, with the room
+/// the roster needs left free.
+///
+/// The roster never wins over the character. If reserving its room would leave
+/// the pet nowhere to stand, the pet is clamped to the work area alone and the
+/// roster hangs off the edge as it did before — an off-screen list is a smaller
+/// loss than an off-screen pet.
+fn clamp_origin(want: (i32, i32), size: (i32, i32), area: WorkArea, margins: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (left, top) = (area.left + margins.0, area.top + margins.1);
+    let (right, bottom) = (
+        area.right - margins.2 - size.0,
+        area.bottom - margins.3 - size.1,
+    );
+    let x = if right < left {
+        fit(want.0, area.left, area.right - size.0)
+    } else {
+        fit(want.0, left, right)
+    };
+    let y = if bottom < top {
+        fit(want.1, area.top, area.bottom - size.1)
+    } else {
+        fit(want.1, top, bottom)
+    };
     (x, y)
+}
+
+/// The work area a point lands in, or the nearest one when it lands in none.
+///
+/// The nearest is what rescues a pet remembered on a monitor that is no longer
+/// attached: her corner is on no screen at all, and the closest one is where she
+/// comes back to.
+fn area_for_point(areas: &[WorkArea], point: (i32, i32)) -> Option<WorkArea> {
+    if let Some(area) = areas.iter().find(|area| {
+        point.0 >= area.left && point.0 < area.right && point.1 >= area.top && point.1 < area.bottom
+    }) {
+        return Some(*area);
+    }
+    areas.iter().copied().min_by_key(|area| {
+        let (cx, cy) = ((area.left + area.right) / 2, (area.top + area.bottom) / 2);
+        let (dx, dy) = ((point.0 - cx) as i64, (point.1 - cy) as i64);
+        dx * dx + dy * dy
+    })
+}
+
+/// The work area of every attached monitor.
+fn work_areas(window: &WebviewWindow) -> Vec<WorkArea> {
+    window
+        .available_monitors()
+        .map(|monitors| {
+            monitors
+                .iter()
+                .map(|monitor| {
+                    let area = monitor.work_area();
+                    WorkArea {
+                        left: area.position.x,
+                        top: area.position.y,
+                        right: area.position.x + area.size.width as i32,
+                        bottom: area.position.y + area.size.height as i32,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The frames the clamp reasons about: the pet's, the roster's when it is on
+/// screen, and the gap between them.
+#[derive(Clone, Copy, Debug)]
+struct Pair {
+    pet: (i32, i32),
+    roster: Option<(i32, i32)>,
+    gap: i32,
+}
+
+impl Pair {
+    fn margins(&self) -> (i32, i32, i32, i32) {
+        pair_margins(self.pet, self.roster, self.gap)
+    }
+}
+
+/// Measure the pair as it is right now.
+///
+/// A hidden roster takes no room: `showSessionList: false` means the pet is
+/// alone on the desktop and may use all of it.
+fn measure_pair(app: &AppHandle) -> Option<Pair> {
+    let pet = app.get_webview_window("pet")?;
+    let pet_size = pet.outer_size().ok()?;
+    let roster_size = app
+        .get_webview_window("roster")
+        .filter(|roster| roster.is_visible().unwrap_or(false))
+        .and_then(|roster| roster.outer_size().ok())
+        .map(|size| (size.width as i32, size.height as i32));
+    Some(Pair {
+        pet: (pet_size.width as i32, pet_size.height as i32),
+        roster: roster_size,
+        gap: gap_px(pet.scale_factor().unwrap_or(1.0)),
+    })
+}
+
+/// Put the pet back on the screen if she has left it.
+///
+/// Every path that reads or writes her position passes through here, because the
+/// saved point is the one fact that can be wrong through nobody's fault: a
+/// monitor unplugged between runs, a scale changed, a drag that ran to the edge.
+/// Returns whether the frame had to move.
+fn ensure_on_screen(app: &AppHandle) -> bool {
+    let Some(pair) = measure_pair(app) else {
+        return false;
+    };
+    settle(app, pair.margins())
+}
+
+/// Put the pet inside the work area, reserving nothing for the roster.
+///
+/// Startup is the one moment the reserve must not be applied: the roster window
+/// still has its configured size and its page has not measured the card yet, so
+/// reserving room for that guess would move the pet away from the position she
+/// was left in — a little, or a lot, on every single start. The reserve comes in
+/// with the list's real size (`roster_set_size`) instead.
+fn settle_without_roster(app: &AppHandle) -> bool {
+    settle(app, (0, 0, 0, 0))
+}
+
+/// Clamp the frame into its work area, allowing for the room the roster needs.
+fn settle(app: &AppHandle, margins: (i32, i32, i32, i32)) -> bool {
+    let Some(pet) = app.get_webview_window("pet") else {
+        return false;
+    };
+    let (Ok(at), Ok(size)) = (pet.outer_position(), pet.outer_size()) else {
+        return false;
+    };
+    let areas = work_areas(&pet);
+    let Some(area) = area_for_point(&areas, (at.x, at.y)) else {
+        return false;
+    };
+    let (x, y) = clamp_origin(
+        (at.x, at.y),
+        (size.width as i32, size.height as i32),
+        area,
+        margins,
+    );
+    if same_place((at.x, at.y), (x, y)) {
+        return false;
+    }
+    let _ = pet.set_position(PhysicalPosition::new(x, y));
+    true
 }
 
 /// Hang the roster off the pet's top edge.
@@ -582,12 +810,12 @@ fn anchor_roster(app: &AppHandle) {
     else {
         return;
     };
-    let scale = pet.scale_factor().unwrap_or(1.0);
+    let gap = gap_px(pet.scale_factor().unwrap_or(1.0));
     let (x, y) = roster_slot(
         (pet_at.x, pet_at.y),
         (pet_size.width as i32, pet_size.height as i32),
         (roster_size.width as i32, roster_size.height as i32),
-        scale,
+        gap,
     );
     if roster
         .outer_position()
@@ -615,14 +843,42 @@ fn follow_roster(app: &AppHandle) {
     ) else {
         return;
     };
-    let scale = pet.scale_factor().unwrap_or(1.0);
-    // The inverse of `roster_slot`.
-    let x = roster_at.x + (roster_size.width as i32 - pet_size.width as i32) / 2;
-    let y = roster_at.y + roster_size.height as i32 + (ROSTER_GAP * scale).round() as i32;
+    // The inverse of `roster_slot`, so the two directions cannot disagree.
+    let (dx, dy) = slot_offset(
+        (pet_size.width as i32, pet_size.height as i32),
+        (roster_size.width as i32, roster_size.height as i32),
+        gap_px(pet.scale_factor().unwrap_or(1.0)),
+    );
+    let x = roster_at.x - dx;
+    let y = roster_at.y - dy;
     if same_place((pet_at.x, pet_at.y), (x, y)) {
         return;
     }
     let _ = pet.set_position(PhysicalPosition::new(x, y));
+}
+
+/// Bring the pet back on screen after she was moved, when that is safe to do.
+///
+/// On Windows the drag is driven by this module (`start_drag_loop`), which
+/// clamps every step itself, so a correction here would only repeat that work.
+/// Everything else that moves the frame — a snap, a display change, the shell —
+/// is caught here. Elsewhere the window manager owns the gesture and recomputes
+/// the position from where the drag started on every mouse move: a clamp
+/// applied between two moves would be undone by the very next one and the frame
+/// would flicker along the edge. There the position is corrected when the
+/// gesture ends (`pet_save_position`) instead.
+fn settle_after_move(app: &AppHandle) {
+    #[cfg(windows)]
+    {
+        if app.state::<PetState>().dragging.load(Ordering::SeqCst) {
+            return;
+        }
+        ensure_on_screen(app);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+    }
 }
 
 /// Keep the pair together when either window is moved or resized.
@@ -651,6 +907,11 @@ fn spawn_cursor_watcher(app: AppHandle) {
             continue;
         };
         let state = app.state::<PetState>();
+        // A held frame stays solid for the whole gesture: a click-through one
+        // has no pointer to release, so the page would never see it end.
+        if state.dragging.load(Ordering::SeqCst) {
+            continue;
+        }
         // The guard is released at the end of the match, so the second lock
         // below cannot deadlock against this one.
         let rect = match state.hit.lock() {
@@ -711,13 +972,109 @@ fn pet_set_click_through(
     Ok(())
 }
 
-/// Begin a native window drag, so the pet follows the pointer without JS math.
+/// How often the drag loop moves the frame.
+///
+/// Windows' own drag loop runs at the pointer's rate; this is close enough to
+/// feel attached to the hand and far enough to cost nothing.
+#[cfg(windows)]
+const DRAG_TICK: Duration = Duration::from_millis(8);
+
+/// Move the pet with the pointer for as long as the button is held.
+///
+/// The window manager's own move loop cannot be constrained: it remembers the
+/// position the gesture started from and adds the pointer's offset to it on
+/// every mouse move, so a correction made between two moves is undone by the
+/// next one — the frame would flicker along the edge instead of stopping at it.
+/// So the loop is driven here instead: the pointer is sampled, the frame is
+/// placed, and the same clamp the rest of the module uses is applied to every
+/// step.
+#[cfg(windows)]
+fn start_drag_loop(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<PetState>();
+    if state.dragging.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let started = app
+        .get_webview_window("pet")
+        .ok_or_else(|| "the pet window is not configured".to_string())
+        .and_then(|pet| spawn_drag(app, &pet));
+    if started.is_err() {
+        state.dragging.store(false, Ordering::SeqCst);
+    }
+    started
+}
+
+#[cfg(windows)]
+fn spawn_drag(app: &AppHandle, pet: &WebviewWindow) -> Result<(), String> {
+    let origin = pet.outer_position().map_err(|error| error.to_string())?;
+    let cursor = pet.cursor_position().map_err(|error| error.to_string())?;
+    let pair = measure_pair(app).ok_or_else(|| "the pet frame is not measurable".to_string())?;
+    let areas = work_areas(pet);
+    // Where the pointer grabbed her, kept for the whole gesture so she does not
+    // slide under the hand.
+    let grab = (
+        cursor.x.round() as i32 - origin.x,
+        cursor.y.round() as i32 - origin.y,
+    );
+    // The frame stays solid while it is held (see `PetState::dragging`).
+    let _ = pet.set_ignore_cursor_events(false);
+    if let Ok(mut click_through) = app.state::<PetState>().click_through.lock() {
+        *click_through = false;
+    }
+    let window = pet.clone();
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let mut placed = (origin.x, origin.y);
+        while pointer::holding() {
+            if let Ok(cursor) = window.cursor_position() {
+                let want = (
+                    cursor.x.round() as i32 - grab.0,
+                    cursor.y.round() as i32 - grab.1,
+                );
+                let point = (cursor.x.round() as i32, cursor.y.round() as i32);
+                let target = match area_for_point(&areas, point) {
+                    Some(area) => clamp_origin(want, pair.pet, area, pair.margins()),
+                    None => want,
+                };
+                if target != placed
+                    && window
+                        .set_position(PhysicalPosition::new(target.0, target.1))
+                        .is_ok()
+                {
+                    placed = target;
+                }
+            }
+            std::thread::sleep(DRAG_TICK);
+        }
+        // Where the gesture ended is the position worth keeping, and the page
+        // may never see the pointerup that ended it.
+        if let Ok(at) = window.outer_position() {
+            store_position(SavedPosition { x: at.x, y: at.y });
+        }
+        handle.state::<PetState>().dragging.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+/// Begin a drag of the pet, wherever the pointer grabbed her.
 ///
 /// The roster calls this too: the pair is rigid, so dragging the list drags the
 /// pet and the list follows through `follow_roster`.
+///
+/// Windows drives the move here so the frame can be clamped on every step;
+/// elsewhere the window manager's own loop is used and the position is
+/// corrected once the gesture ends.
 #[tauri::command]
 fn pet_start_drag(window: WebviewWindow) -> Result<(), String> {
-    window.start_dragging().map_err(|error| error.to_string())
+    #[cfg(windows)]
+    {
+        let _ = &window;
+        start_drag_loop(window.app_handle())
+    }
+    #[cfg(not(windows))]
+    {
+        window.start_dragging().map_err(|error| error.to_string())
+    }
 }
 
 /// Resize the frame, keeping the top-left corner where it is.
@@ -745,6 +1102,9 @@ fn roster_set_size(app: AppHandle, width: f64, height: f64) -> Result<(), String
         .set_size(LogicalSize::new(width.max(48.0), height.max(48.0)))
         .map_err(|error| error.to_string())?;
     anchor_roster(&app);
+    // A taller list reserves more room above the pet, and if the pair no longer
+    // fits in the work area she is the one that has to move.
+    ensure_on_screen(&app);
     Ok(())
 }
 
@@ -770,6 +1130,9 @@ fn pet_set_always_on_top(app: AppHandle, enabled: bool) -> Result<(), String> {
 #[tauri::command]
 fn pet_set_visible(app: AppHandle, visible: bool) -> Result<(), String> {
     if visible {
+        // The desktop may have changed while the pair was hidden — a monitor
+        // unplugged, a scale changed — so she is put back before being shown.
+        ensure_on_screen(&app);
         anchor_roster(&app);
     }
     for label in ["pet", "roster"] {
@@ -807,6 +1170,9 @@ fn roster_set_shown(app: AppHandle, shown: bool) -> Result<(), String> {
 /// roster too would just be a second copy of the same fact.
 #[tauri::command]
 fn pet_save_position(app: AppHandle) -> Result<(), String> {
+    // A point the pet cannot be put back on is not worth remembering: an
+    // off-screen position is what makes her unfindable after a restart.
+    ensure_on_screen(&app);
     let window = app
         .get_webview_window("pet")
         .ok_or_else(|| "the pet window is not configured".to_string())?;
@@ -1001,6 +1367,9 @@ pub fn run() {
                 if let Some(position) = load_position() {
                     let _ = window.set_position(PhysicalPosition::new(position.x, position.y));
                 }
+                // The remembered point is only a wish: the screen it was saved
+                // on may be gone. This is what keeps her findable.
+                settle_without_roster(app.handle());
             }
             // The pair's geometry is decided here, not in the pages: both windows
             // report their moves and whichever one the user dragged drives it.
@@ -1011,10 +1380,20 @@ pub fn run() {
                 let handle = app.handle().clone();
                 let roster = label == "roster";
                 window.on_window_event(move |event| match event {
-                    tauri::WindowEvent::Moved(_) => on_window_moved(&handle, label),
+                    // The shell moves the frame too — a snap, a display change —
+                    // so a move is not only the drag loop's doing.
+                    tauri::WindowEvent::Moved(_) => {
+                        settle_after_move(&handle);
+                        on_window_moved(&handle, label);
+                    }
                     // Folding changes the roster's height and its bottom edge is
                     // the anchor, so a resize has to re-hang it.
                     tauri::WindowEvent::Resized(_) if roster => anchor_roster(&handle),
+                    // Scaling resizes the pet around a fixed corner, so growing
+                    // at the bottom-right would take her over the edge.
+                    tauri::WindowEvent::Resized(_) => {
+                        ensure_on_screen(&handle);
+                    }
                     _ => {}
                 });
             }
@@ -1035,4 +1414,101 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("desktop pet: the window failed to start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The screen the pet is developed on: 1920x1200 with a 48 px taskbar.
+    const AREA: WorkArea = WorkArea {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1152,
+    };
+    /// The character frame at 100% scale.
+    const PET: (i32, i32) = (280, 280);
+    /// The roster frame at its configured size.
+    const ROSTER: (i32, i32) = (320, 190);
+
+    #[test]
+    fn a_pet_that_already_fits_stays_where_she_is() {
+        let margins = pair_margins(PET, None, 8);
+        assert_eq!(clamp_origin((800, 600), PET, AREA, margins), (800, 600));
+    }
+
+    #[test]
+    fn every_edge_stops_her() {
+        let margins = (0, 0, 0, 0);
+        assert_eq!(clamp_origin((-400, 600), PET, AREA, margins), (0, 600));
+        assert_eq!(clamp_origin((1800, 600), PET, AREA, margins), (1640, 600));
+        assert_eq!(clamp_origin((800, -300), PET, AREA, margins), (800, 0));
+        assert_eq!(clamp_origin((800, 1400), PET, AREA, margins), (800, 872));
+    }
+
+    #[test]
+    fn a_position_below_the_screen_comes_back() {
+        // The point this pet was actually saved at: wholly under the desktop.
+        let margins = pair_margins(PET, Some(ROSTER), 8);
+        assert_eq!(clamp_origin((1555, 1272), PET, AREA, margins), (1555, 872));
+    }
+
+    #[test]
+    fn the_roster_reserves_the_room_it_hangs_in() {
+        let margins = pair_margins(PET, Some(ROSTER), 8);
+        // 190 tall, an 8 px gap above her, 20 px wider on each side.
+        assert_eq!(margins, (20, 198, 20, 0));
+        assert_eq!(clamp_origin((100, -500), PET, AREA, margins).1, 198);
+        assert_eq!(
+            clamp_origin((5000, 600), PET, AREA, margins).0,
+            AREA.right - 20 - PET.0
+        );
+    }
+
+    #[test]
+    fn the_reserved_room_never_hides_the_pet_herself() {
+        // A frame taller than the desktop: nothing can fit, so the top of the
+        // desktop is where she goes.
+        let tall = (280, 1300);
+        let margins = pair_margins(tall, Some(ROSTER), 8);
+        assert_eq!(clamp_origin((100, 900), tall, AREA, margins).1, 0);
+    }
+
+    #[test]
+    fn the_room_the_roster_needs_is_where_the_roster_goes() {
+        // Clamping and hanging describe the pair the same way, so a pet held at
+        // the edge still has her list fully on the screen.
+        let roster = (321, 190);
+        let margins = pair_margins(PET, Some(roster), 8);
+        let pet = clamp_origin((5000, 500), PET, AREA, margins);
+        let slot = roster_slot(pet, PET, roster, 8);
+        assert!(slot.0 >= AREA.left);
+        assert!(slot.0 + roster.0 <= AREA.right);
+        assert!(slot.1 >= AREA.top);
+    }
+
+    #[test]
+    fn an_odd_roster_width_still_fits() {
+        let margins = pair_margins(PET, Some((321, 190)), 8);
+        assert_eq!(margins.0 + margins.2, 321 - PET.0);
+    }
+
+    #[test]
+    fn the_nearest_screen_is_the_one_she_comes_back_to() {
+        let areas = [
+            WorkArea { left: 0, top: 0, right: 1920, bottom: 1152 },
+            WorkArea { left: 1920, top: 0, right: 3840, bottom: 1152 },
+        ];
+        assert_eq!(
+            area_for_point(&areas, (2500, 400)),
+            Some(areas[1]),
+            "a point on the second screen belongs to it"
+        );
+        assert_eq!(
+            area_for_point(&areas, (5000, 3000)),
+            Some(areas[1]),
+            "a point beyond every screen falls back to the nearest"
+        );
+    }
 }
