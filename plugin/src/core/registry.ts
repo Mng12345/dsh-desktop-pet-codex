@@ -41,8 +41,19 @@ const tail = (text: string, limit: number): string =>
 
 /** Everything that can move the roster. Produced by the Host half's adapters. */
 export type RegistryEvent =
-  /** A full baseline: rows not present are dropped. */
-  | { readonly kind: 'snapshot'; readonly summaries: readonly SessionSummary[] }
+  /**
+   * A full baseline: rows not present are dropped.
+   *
+   * `touched` names the rows an event changed while the list was being read.
+   * Their list row may be older than the facts already held, so it only gets to
+   * fill what no event can change — the directory a session lives in and its
+   * lineage — and never replaces a running state an event may have moved on.
+   */
+  | {
+      readonly kind: 'snapshot'
+      readonly summaries: readonly SessionSummary[]
+      readonly touched?: ReadonlySet<SessionId>
+    }
   /** One row appeared or changed at the list level. */
   | { readonly kind: 'upsert'; readonly summary: SessionSummary }
   | { readonly kind: 'remove'; readonly id: SessionId }
@@ -288,16 +299,36 @@ const applyFrame = (facts: SessionFacts, frame: StreamFrame): SessionFacts => {
   }
 }
 
+/**
+ * What a list row may still say about a session an event has overtaken.
+ *
+ * A session's directory and parent are settled when it is created; running
+ * state, approvals, tools and titles are all things events move. A row that
+ * lost the race to an event is still often the only place that knows where the
+ * session lives — a stub born from a turn start has no directory at all — so
+ * fill those in and leave everything else to the event.
+ */
+const withOrigin = (facts: SessionFacts, summary: SessionSummary): SessionFacts => {
+  const cwd = facts.cwd ?? summary.cwd
+  const parentId = facts.parentId ?? summary.parentSessionId
+  if (cwd === facts.cwd && parentId === facts.parentId) return facts
+  return { ...facts, cwd, parentId }
+}
+
 /** Rebuild the roster from a baseline, keeping facts the baseline cannot carry. */
 const reduceSnapshot = (
   state: Registry,
   summaries: readonly SessionSummary[],
+  touched?: ReadonlySet<SessionId>,
 ): Registry => {
   const byId = new Map<SessionId, SessionFacts>()
   for (const summary of summaries) {
+    const previous = state.byId.get(summary.sessionId)
     byId.set(
       summary.sessionId,
-      factsFromSummary(summary, state.byId.get(summary.sessionId)),
+      previous !== undefined && touched?.has(summary.sessionId) === true
+        ? withOrigin(previous, summary)
+        : factsFromSummary(summary, previous),
     )
   }
   return sameRegistry(state.byId, byId)
@@ -315,7 +346,7 @@ const reduceSnapshot = (
 export const reduceRegistry = (state: Registry, event: RegistryEvent): Registry => {
   switch (event.kind) {
     case 'snapshot':
-      return reduceSnapshot(state, event.summaries)
+      return reduceSnapshot(state, event.summaries, event.touched)
     case 'upsert':
       return upsert(state, event.summary)
     case 'remove': {

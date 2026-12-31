@@ -201,11 +201,30 @@ const applyFrame = (facts, frame) => {
         }
     }
 };
+/**
+ * What a list row may still say about a session an event has overtaken.
+ *
+ * A session's directory and parent are settled when it is created; running
+ * state, approvals, tools and titles are all things events move. A row that
+ * lost the race to an event is still often the only place that knows where the
+ * session lives — a stub born from a turn start has no directory at all — so
+ * fill those in and leave everything else to the event.
+ */
+const withOrigin = (facts, summary) => {
+    const cwd = facts.cwd ?? summary.cwd;
+    const parentId = facts.parentId ?? summary.parentSessionId;
+    if (cwd === facts.cwd && parentId === facts.parentId)
+        return facts;
+    return { ...facts, cwd, parentId };
+};
 /** Rebuild the roster from a baseline, keeping facts the baseline cannot carry. */
-const reduceSnapshot = (state, summaries) => {
+const reduceSnapshot = (state, summaries, touched) => {
     const byId = new Map();
     for (const summary of summaries) {
-        byId.set(summary.sessionId, factsFromSummary(summary, state.byId.get(summary.sessionId)));
+        const previous = state.byId.get(summary.sessionId);
+        byId.set(summary.sessionId, previous !== undefined && touched?.has(summary.sessionId) === true
+            ? withOrigin(previous, summary)
+            : factsFromSummary(summary, previous));
     }
     return sameRegistry(state.byId, byId)
         ? state
@@ -221,7 +240,7 @@ const reduceSnapshot = (state, summaries) => {
 export const reduceRegistry = (state, event) => {
     switch (event.kind) {
         case 'snapshot':
-            return reduceSnapshot(state, event.summaries);
+            return reduceSnapshot(state, event.summaries, event.touched);
         case 'upsert':
             return upsert(state, event.summary);
         case 'remove': {

@@ -22,10 +22,18 @@ import type { PendingInteraction, Registry, SessionId, SessionSummary, StreamFra
 export declare const THOUGHT_LIMIT = 400;
 /** Everything that can move the roster. Produced by the Host half's adapters. */
 export type RegistryEvent = 
-/** A full baseline: rows not present are dropped. */
+/**
+ * A full baseline: rows not present are dropped.
+ *
+ * `touched` names the rows an event changed while the list was being read.
+ * Their list row may be older than the facts already held, so it only gets to
+ * fill what no event can change — the directory a session lives in and its
+ * lineage — and never replaces a running state an event may have moved on.
+ */
 {
     readonly kind: 'snapshot';
     readonly summaries: readonly SessionSummary[];
+    readonly touched?: ReadonlySet<SessionId>;
 }
 /** One row appeared or changed at the list level. */
  | {

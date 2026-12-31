@@ -72,6 +72,14 @@ const PUBLISH_WINDOW_MS = 300;
  * on every tick.
  */
 const PET_RETRY_MS = 30_000;
+/**
+ * How many unwatched complete rows may wait for their first turn.
+ *
+ * Creation events for sessions nobody ever watches are rare, and a row is
+ * dropped as soon as it is used or the roster already keeps the session; the
+ * cap is only here so a stream of never-started sessions cannot grow the map.
+ */
+const PENDING_SUMMARIES_MAX = 64;
 /** Render an unknown thrown value as a message. */
 const describe = (error) => error instanceof Error ? error.message : String(error);
 /**
@@ -97,7 +105,9 @@ export const startPetRuntime = (ctx, config, bundleDir) => {
         hasBaseline: false,
         lastWatchKey: savedWatch === null ? '' : JSON.stringify(savedWatch),
         clientSequences: new Map(),
-        sourceRevision: 0,
+        changeSeq: 0,
+        touchedAt: new Map(),
+        pendingSummaries: new Map(),
         initialStarts: new Set(),
         subagents: new Set(),
         lastBaseline: [],
@@ -217,6 +227,12 @@ export const startPetRuntime = (ctx, config, bundleDir) => {
         if (!admits(event))
             return;
         runtime.registry = reduceRegistry(runtime.registry, event);
+        if (event.kind === 'upsert')
+            runtime.pendingSummaries.delete(event.summary.sessionId);
+        if (event.kind !== 'snapshot') {
+            runtime.changeSeq += 1;
+            runtime.touchedAt.set(event.kind === 'upsert' ? event.summary.sessionId : event.id, runtime.changeSeq);
+        }
         if (event.kind === 'settled' || event.kind === 'error' || event.kind === 'remove')
             persistPending();
         if (runtime.pendingPublish === null) {
@@ -375,14 +391,10 @@ export const startPetRuntime = (ctx, config, bundleDir) => {
      */
     const baseline = async () => {
         try {
-            const sourceRevision = runtime.sourceRevision;
+            const started = runtime.changeSeq;
             const value = await ctx.sessionController.list({}, runtime.abort.signal);
             if (runtime.disposed)
                 return;
-            if (sourceRevision !== runtime.sourceRevision) {
-                void baseline();
-                return;
-            }
             const summaries = decodeSummaryList(value);
             runtime.lastBaseline = summaries;
             runtime.hasBaseline = true;
@@ -394,9 +406,18 @@ export const startPetRuntime = (ctx, config, bundleDir) => {
                 }
             }
             seedIfEmpty();
+            // A row read while events were still folding may be older than what the
+            // roster already holds for the sessions those events named. Discarding
+            // the whole read for that starved under a busy turn; instead the row
+            // still fills in the fixed facts (directory, lineage) for the sessions
+            // events moved during the read, and replaces only the ones they did not.
+            const touched = new Set(summaries
+                .filter((summary) => (runtime.touchedAt.get(summary.sessionId) ?? 0) > started)
+                .map((summary) => summary.sessionId));
             commit({
                 kind: 'snapshot',
                 summaries: summaries.filter((summary) => keeps(summary.sessionId, summary.parentSessionId, summary.isSubagent)),
+                touched,
             });
             if (!runtime.restored && runtime.watch !== null) {
                 runtime.restored = true;
@@ -565,10 +586,37 @@ export const startPetRuntime = (ctx, config, bundleDir) => {
         if (config.autoLaunch)
             launchWindow('activation');
     };
-    runtime.registrations.push(...subscribeSources(ctx, (event) => {
-        if (event.kind !== 'stream' && event.kind !== 'activity' && event.kind !== 'tool' && event.kind !== 'title') {
-            runtime.sourceRevision += 1;
+    /**
+     * Keep a complete list row until its session is watched.
+     *
+     * `api-session/added` carries the whole row — directory, title, lineage — but
+     * it fires when the session is created, before it is watched: a conversation
+     * joins the watched set when its first turn starts. Dropping the row in that
+     * gap left the turn-start stub with no directory, which is the state that
+     * renders under "ungrouped" until a baseline happens to land. Rows the roster
+     * already keeps are committed as usual and need no copy here.
+     */
+    const remember = (summary) => {
+        const id = summary.sessionId;
+        runtime.pendingSummaries.delete(id);
+        if (summary.isSubagent || runtime.registry.byId.has(id) ||
+            keeps(id, summary.parentSessionId, summary.isSubagent)) {
+            return;
         }
+        runtime.pendingSummaries.set(id, summary);
+        while (runtime.pendingSummaries.size > PENDING_SUMMARIES_MAX) {
+            const oldest = runtime.pendingSummaries.keys().next().value;
+            if (oldest === undefined)
+                break;
+            runtime.pendingSummaries.delete(oldest);
+        }
+    };
+    runtime.registrations.push(...subscribeSources(ctx, (event) => {
+        // A complete row for a session that is not watched yet would be refused
+        // by `admits`; set it aside so the turn that watches the session can use
+        // it instead of a directory-less stub.
+        if (event.kind === 'upsert')
+            remember(event.summary);
         // A turn-start can arrive before the new list row; only that entry signal
         // permits the list-level running fact to create its watched stub.
         if (event.kind === 'running' && event.running &&
@@ -578,14 +626,18 @@ export const startPetRuntime = (ctx, config, bundleDir) => {
         }
         commit(event);
     }, (id) => {
-        runtime.sourceRevision += 1;
         if (runtime.subagents.has(id) || runtime.archived.has(id))
             return;
         const watch = runtime.watch ?? runtime.initialStarts;
         if (!watch.has(id)) {
             watch.add(id);
             persistWatch();
-            const summary = runtime.lastBaseline.find((row) => row.sessionId === id);
+            // The row set aside at creation is the freshest full description of
+            // this session; the last baseline is the fallback for a conversation
+            // that began before this listener was there.
+            const summary = runtime.pendingSummaries.get(id) ??
+                runtime.lastBaseline.find((row) => row.sessionId === id);
+            runtime.pendingSummaries.delete(id);
             if (summary !== undefined)
                 commit({ kind: 'upsert', summary: { ...summary, running: true } });
             log.debug('watching %s: a turn started', id);

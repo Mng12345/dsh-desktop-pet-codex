@@ -3,7 +3,7 @@
  * without a Harness. Run with `node scripts/smoke.mjs` after `npm run build`.
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -39,6 +39,7 @@ import {
   registerFocusRoutes,
 } from '../lib/host/focus.js'
 import { PET_PATH, registerPresenceRoutes } from '../lib/host/presence.js'
+import { startPetRuntime } from '../lib/host/runtime.js'
 import { binaryName, buildTarget, resolvePetExecutable } from '../lib/host/pet-process.js'
 import { routeOf, tokenAccepted } from '../lib/host/bridge.js'
 import { sseFrame } from '../lib/core/wire.js'
@@ -320,6 +321,67 @@ check('a delayed baseline never rewinds the activity watermark of a retained res
   assert.equal(persisted[0].updatedAt, 20)
   const rebooted = registryOf([{ sessionId: 'a', updatedAt: 20 }])
   assert.equal(restoreEvents(persisted, rebooted.byId).length, 1)
+})
+
+check('a baseline row overtaken by events still fills in the directory of a turn-start stub', () => {
+  // The stub: a session known only from its turn starting, with no directory.
+  const stub = reduceRegistry(emptyRegistry, { kind: 'running', id: 'new', running: true, at: 1 })
+  assert.equal(stub.byId.get('new').cwd, null)
+  // The list read finishes after the turn started. Its row is older on running
+  // state, but it is the only place that knows where the session lives.
+  const healed = reduceRegistry(stub, {
+    kind: 'snapshot',
+    summaries: decodeSummaryList({
+      items: [{ sessionId: 'new', cwd: 'D:\\projects\\gif-master', running: false, updatedAt: 4 }],
+    }),
+    touched: new Set(['new']),
+  })
+  assert.equal(healed.byId.get('new').cwd, 'D:\\projects\\gif-master')
+  assert.equal(healed.byId.get('new').running, true, 'the newer event keeps running state')
+})
+
+check('a snapshot row touched by events leaves pending and title to the events', () => {
+  let state = registryOf([{ sessionId: 'a', cwd: 'D:\\p\\one', running: true, updatedAt: 5 }])
+  state = reduceRegistry(state, { kind: 'pending', id: 'a', pending: 'approval' })
+  state = reduceRegistry(state, { kind: 'title', id: 'a', title: '新标题' })
+  const merged = reduceRegistry(state, {
+    kind: 'snapshot',
+    summaries: decodeSummaryList({
+      items: [{ sessionId: 'a', cwd: 'D:\\p\\two', running: false, updatedAt: 1 }],
+    }),
+    touched: new Set(['a']),
+  })
+  const facts = merged.byId.get('a')
+  assert.equal(facts.pending, 'approval')
+  assert.equal(facts.title, '新标题')
+  assert.equal(facts.running, true)
+  assert.equal(facts.cwd, 'D:\\p\\one', 'a directory already known is never replaced')
+})
+
+check('a row no event touched still replaces the facts wholesale', () => {
+  const state = registryOf([{ sessionId: 'a', cwd: 'D:\\p\\one', running: true, updatedAt: 5 }])
+  const next = reduceRegistry(state, {
+    kind: 'snapshot',
+    summaries: decodeSummaryList({
+      items: [{ sessionId: 'a', cwd: 'D:\\p\\one', running: false, updatedAt: 9 }],
+    }),
+    touched: new Set(),
+  })
+  assert.equal(next.byId.get('a').running, false)
+  assert.equal(next.byId.get('a').updatedAt, 9)
+})
+
+check('a touched snapshot still drops rows the list no longer has', () => {
+  const state = registryOf([
+    { sessionId: 'a', cwd: 'D:\\p\\one' },
+    { sessionId: 'b', cwd: 'D:\\p\\one' },
+  ])
+  const next = reduceRegistry(state, {
+    kind: 'snapshot',
+    summaries: decodeSummaryList({ items: [{ sessionId: 'a', cwd: 'D:\\p\\one' }] }),
+    touched: new Set(['a']),
+  })
+  assert.deepEqual([...next.byId.keys()], ['a'])
 })
 
 // ---------------------------------------------------------------- the roster
@@ -1611,6 +1673,215 @@ check('a flat bin/ from a hand-assembled build is still accepted', () => {
 check('an explicitly configured executable wins over both', () => {
   assert.equal(resolvePetExecutable('/custom/pet', bundle, 'linux', 'x64'), '/custom/pet')
 })
+
+// ------------------------------------------------------------ host runtime
+// The shell is the real one; only the Harness around it is a stand-in: a
+// context object holding the methods the runtime calls, and a sessionController
+// whose answers this test scripts. The bridge is real, so `GET /state` shows
+// what the pet window would have been handed.
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** One stand-in Host context; `emit` feeds the listeners subscribeSources registered. */
+const standIn = (state) => {
+  const listeners = new Map()
+  const host = {
+    logger: () => silentLog,
+    effect: (setup) => {
+      const dispose = setup()
+      return typeof dispose === 'function' ? dispose : () => {}
+    },
+    on: (event, listener) => {
+      if (!listeners.has(event)) listeners.set(event, [])
+      listeners.get(event).push(listener)
+      return () => {
+        const list = listeners.get(event) ?? []
+        const at = list.indexOf(listener)
+        if (at >= 0) list.splice(at, 1)
+      }
+    },
+    get: () => undefined,
+    inject: (keys, callback) => {
+      const scoped = {
+        ...host,
+        webServer: undefined,
+        get: (key) => (key === 'workspaceRegistry' ? state.workspaceRegistry : undefined),
+      }
+      callback(scoped)
+      return () => {}
+    },
+    sessionController: { list: () => state.list() },
+  }
+  return {
+    host,
+    emit: (event, ...args) => {
+      for (const listener of listeners.get(event) ?? []) listener(...args)
+    },
+  }
+}
+
+/** Start the real runtime against a temp DSH home and hand back how to read it. */
+const up = async (state) => {
+  const home = mkdtempSync(join(tmpdir(), 'pet-host-'))
+  const saved = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const dir = join(home, 'desktop-pet-codex')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'watch.json'), JSON.stringify({ version: 1, ids: [] }))
+  const { host, emit } = standIn(state)
+  const dispose = startPetRuntime(
+    host,
+    resolveConfig({ port: 48_611, portAttempts: 30, autoLaunch: false, resyncMs: 0, requireToken: true }),
+    home,
+  )
+  const cleanup = async () => {
+    dispose()
+    await pause(40)
+    if (saved === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = saved
+    rmSync(home, { recursive: true, force: true })
+  }
+  try {
+    let endpoint
+    for (let i = 0; i < 250 && endpoint === undefined; i += 1) {
+      await pause(20)
+      try { endpoint = JSON.parse(readFileSync(join(dir, 'endpoint.json'), 'utf8')) } catch {}
+    }
+    assert.ok(endpoint, 'the bridge did not come up')
+    const read = async () => {
+      const response = await fetch(`${endpoint.url}/state`, { headers: { 'x-pet-token': endpoint.token } })
+      assert.equal(response.status, 200)
+      return response.json()
+    }
+    // The bootstrap baseline publishes the first snapshot; wait for it so the
+    // list read this test holds open is the only one it controls.
+    let first = null
+    for (let i = 0; i < 100 && first === null; i += 1) {
+      try { first = await read() } catch { first = null }
+      if (first === null) await pause(20)
+    }
+    assert.ok(first, 'the bootstrap snapshot never arrived')
+    return { emit, read, close: cleanup }
+  } catch (error) {
+    await cleanup()
+    throw error
+  }
+}
+
+/** Poll the bridge until the roster has caught up; the caller asserts what settled. */
+const eventually = async (read, predicate, tries = 150) => {
+  let snapshot = null
+  for (let i = 0; i < tries; i += 1) {
+    snapshot = await read()
+    if (predicate(snapshot)) return snapshot
+    await pause(20)
+  }
+  return snapshot
+}
+
+const GIF_WORKSPACE = [{ id: 'ws-gif', path: 'D:\\projects\\gif-master', title: 'gif-master', sessionIds: [] }]
+const gifRow = (extra) => ({
+  updatedAt: 1_000,
+  running: false,
+  agentAvailable: false,
+  blank: false,
+  cwd: 'D:\\projects\\gif-master',
+  ...extra,
+})
+
+const runtimeChecks = [
+  ['a new session is grouped by the creation row, before any baseline lists it', async () => {
+    const state = {
+      workspaceRegistry: { list: () => GIF_WORKSPACE, archivedSessionIds: [] },
+      impl: () => Promise.resolve({ items: [] }),
+      list() { return this.impl() },
+    }
+    const pet = await up(state)
+    try {
+      // From here the list read is held open: the group can only be right if the
+      // row from `api-session/added` itself was enough.
+      let release = () => {}
+      const created = gifRow({
+        sessionId: 'session-gif-new',
+        projections: { values: { title: 'GIF工具上传与逐帧编辑' } },
+      })
+      state.impl = () => new Promise((resolve) => { release = () => resolve({ items: [created] }) })
+      pet.emit('api-session/added', created)
+      await pause(60)
+      const before = await pet.read()
+      assert.equal(before.groups.length, 0, 'an unwatched session must not show yet')
+
+      pet.emit('session/event', { id: created.sessionId }, { type: 'turn/start', time: 1_001 })
+      const snapshot = await eventually(pet.read, (s) => s.groups.length === 1)
+      assert.equal(snapshot.groups.length, 1, 'the turn puts the new session on the roster')
+      assert.equal(snapshot.groups[0].id, 'ws:ws-gif')
+      assert.equal(snapshot.groups[0].title, 'gif-master')
+      assert.equal(snapshot.groups[0].nodes[0].session.id, created.sessionId)
+      assert.equal(snapshot.groups[0].nodes[0].session.title, 'GIF工具上传与逐帧编辑')
+      assert.equal(snapshot.groups[0].nodes[0].session.running, true)
+      assert.equal(snapshot.groups.some((group) => group.id === 'none'), false, 'no ungrouped bucket')
+
+      release()
+      await pause(80)
+      const after = await pet.read()
+      assert.equal(after.groups[0].id, 'ws:ws-gif', 'the baseline that lands afterwards keeps the group')
+    } finally {
+      await pet.close()
+    }
+  }],
+  ['a baseline that lands during a turn fills a stub’s directory without rewinding the turn', async () => {
+    const state = {
+      workspaceRegistry: { list: () => GIF_WORKSPACE, archivedSessionIds: [] },
+      impl: () => Promise.resolve({ items: [] }),
+      list() { return this.impl() },
+    }
+    const pet = await up(state)
+    try {
+      // No creation row for this session: the only word of it is the turn start,
+      // which is exactly how the directory-less, "ungrouped" stub is born.
+      let release = () => {}
+      state.impl = () => new Promise((resolve) => {
+        release = () => resolve({
+          items: [gifRow({
+            sessionId: 'session-gif-race',
+            updatedAt: 7,
+            running: false,
+            projections: { values: { title: '逐帧编辑器交互优化' } },
+          })],
+        })
+      })
+      pet.emit('session/event', { id: 'session-gif-race' }, { type: 'turn/start', time: 1_001 })
+      const stub = await eventually(pet.read, (s) => s.groups.length === 1)
+      assert.equal(stub.groups[0].id, 'none', 'the stub starts ungrouped: the reported bug, reproduced')
+      assert.equal(stub.groups[0].nodes[0].session.label, null)
+
+      // An approval arrives while the list read is still in flight.
+      pet.emit('session/event', { id: 'session-gif-race' }, { type: 'approval/asked', data: { kind: 'approval' } })
+      await pause(40)
+      release()
+      const snapshot = await eventually(pet.read, (s) => s.groups.length === 1 && s.groups[0].id === 'ws:ws-gif')
+      assert.equal(snapshot.groups.length, 1)
+      assert.equal(snapshot.groups[0].id, 'ws:ws-gif')
+      const view = snapshot.groups[0].nodes[0].session
+      assert.equal(view.id, 'session-gif-race')
+      assert.equal(view.running, true, 'the older row must not rewind the running state the turn set')
+      assert.equal(view.phase, 'waiting', 'the approval that arrived mid-read survives the merge')
+      assert.equal(view.label, 'gif-master')
+    } finally {
+      await pet.close()
+    }
+  }],
+]
+
+for (const [label, fn] of runtimeChecks) {
+  try {
+    await fn()
+    results.push(`  ok   ${label}`)
+  } catch (error) {
+    results.push(`  FAIL ${label}: ${error.message}`)
+    process.exitCode = 1
+  }
+}
 
 rmSync(bundle, { recursive: true, force: true })
 
